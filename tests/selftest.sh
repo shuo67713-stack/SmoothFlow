@@ -1,7 +1,7 @@
 #!/system/bin/sh
 # SPDX-License-Identifier: GPL-3.0-only
 # Copyright (c) 2026 硕
-# SmoothFlow 5.0.6-rc7 隔离自测
+# SmoothFlow 5.0.6-rc9 隔离自测
 # 在临时目录里构造假的 sysfs / procfs / cgroup，验证：
 #   拓扑识别、日常/游戏/省电档写入、恢复语义、拓扑失效 fail-closed、
 #   配置白名单解析、cgroup 游戏识别、屏幕状态快路径。
@@ -996,6 +996,115 @@ OUT=$(run '
     printf "%s|%s|%s|%s|%s|%s|%s" "$_lp" "$_asl" "$_rld" "$_profile" "$_super" "$_reap" "$_pid"
 ')
 [ "$OUT" = "1|1|1|clean|clean|clean|absent" ] && ok "自身 stat 不可读时 profile/supervisor/reap 锁均拒绝发布并清理空目录" || bad "发布守卫负向：[$OUT]"
+
+# ---- 57. rc9：SIGTERM/SIGKILL 后 cmdline 已空、尚未成僵尸/未回收的退出窗口 ----
+# 假 PID 取 4194311 起，大于内核 PID_MAX_LIMIT(4194304)，即使某些 Shell 下 kill 覆盖不生效也不可能误伤真实进程。
+# 状态迁移由 kill/sleep 覆盖驱动，确定性复现“pid_is_ours 因 cmdline 为空判失败，但进程仍在”的窗口。
+SF57_PRE='
+    rm -f "$STOPF" "$SUPIDF" "$PIDF" "$DATADIR/k57"
+    rm -rf "$SUPLOCK" "$DAEMON_LOCK"
+    st57() { mkdir -p "$PROC/$1"; printf "%s (sh) %s 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 %s\n" "$1" "$2" "$3" > "$PROC/$1/stat"; }
+    cmd57() { printf "/system/bin/sh /data/adb/modules/smoothflow/bin/daemon.sh\n" > "$PROC/$1/cmdline"; }
+    empty57() { : > "$PROC/$1/cmdline"; }
+    klog57() { if [ -f "$DATADIR/k57" ]; then tr "\n" , < "$DATADIR/k57"; else printf none; fi; }
+    pidf57() { if [ -e "$PIDF" ]; then read_node "$PIDF"; else printf absent; fi; }
+    _n57=0; _k957=0
+'
+# 57a：SIGTERM 后进入退出窗口（cmdline 空、状态 R），数轮后变僵尸：应等待并报告成功，不升级 SIGKILL。
+OUT=$(run "$SF57_PRE"'
+    st57 4194311 S 5711; cmd57 4194311; printf "4194311 5711\n" > "$PIDF"
+    kill() { printf "%s\n" "$*" >> "$DATADIR/k57"; case "$1" in -9) ;; *) empty57 "$1"; st57 "$1" R 5711 ;; esac; return 0; }
+    sleep() { _n57=$((_n57 + 1)); [ "$_n57" = 3 ] && st57 4194311 Z 5711; return 0; }
+    stop_daemon >/dev/null 2>&1; _rc=$?
+    printf "%s|%s|%s" "$_rc" "$(pidf57)" "$(klog57)"
+')
+[ "$OUT" = "0|absent|4194311," ] && ok "SIGTERM 后 cmdline 已空、尚未成僵尸：等待至 Z 后报告停止成功，不误升级 SIGKILL" || bad "退出窗口→僵尸：[$OUT]"
+
+# 57b：忽略 SIGTERM，SIGKILL 后进入退出窗口，随后进程消失：应报告成功。
+OUT=$(run "$SF57_PRE"'
+    st57 4194312 S 5712; cmd57 4194312; printf "4194312 5712\n" > "$PIDF"
+    kill() { printf "%s\n" "$*" >> "$DATADIR/k57"; case "$1" in -9) _k957=1; empty57 "$2"; st57 "$2" R 5712 ;; esac; return 0; }
+    sleep() { if [ "$_k957" = 1 ]; then _n57=$((_n57 + 1)); [ "$_n57" = 2 ] && rm -rf "$PROC/4194312"; fi; return 0; }
+    stop_daemon >/dev/null 2>&1; _rc=$?
+    printf "%s|%s|%s" "$_rc" "$(pidf57)" "$(klog57)"
+')
+[ "$OUT" = "0|absent|4194312,-9 4194312," ] && ok "SIGKILL 后 cmdline 已空、进程随后消失：等待后报告停止成功" || bad "SIGKILL 退出窗口→消失：[$OUT]"
+
+# 57c：SIGKILL 后卡在退出窗口（cmdline 空、状态 D）不结束：有界等待后 fail-closed，保留 PID 记录。
+OUT=$(run "$SF57_PRE"'
+    st57 4194313 S 5713; cmd57 4194313; printf "4194313 5713\n" > "$PIDF"
+    kill() { printf "%s\n" "$*" >> "$DATADIR/k57"; case "$1" in -9) _k957=1; empty57 "$2"; st57 "$2" D 5713 ;; esac; return 0; }
+    sleep() { [ "$_k957" = 1 ] && _n57=$((_n57 + 1)); return 0; }
+    stop_daemon >/dev/null 2>&1; _rc=$?
+    _b="n=$_n57"; [ "$_n57" -ge 1 ] && [ "$_n57" -le 25 ] && _b=bounded-wait
+    printf "%s|%s|%s|%s" "$_rc" "$(pidf57)" "$(klog57)" "$_b"
+')
+[ "$OUT" = "1|4194313 5713|4194313,-9 4194313,|bounded-wait" ] && ok "退出窗口长期不结束：有界等待后失败关闭并保留 PID 记录，不重复发信号" || bad "退出窗口卡住：[$OUT]"
+
+# 57d：SIGTERM 后原进程退出、PID 立即被复用（新 starttime、cmdline 空）：视为原实例已死，不向新进程发信号。
+OUT=$(run "$SF57_PRE"'
+    st57 4194314 S 5714; cmd57 4194314; printf "4194314 5714\n" > "$PIDF"
+    kill() { printf "%s\n" "$*" >> "$DATADIR/k57"; case "$1" in -9) ;; *) empty57 "$1"; st57 "$1" S 9999 ;; esac; return 0; }
+    sleep() { return 0; }
+    stop_daemon >/dev/null 2>&1; _rc=$?
+    printf "%s|%s|%s" "$_rc" "$(pidf57)" "$(klog57)"
+')
+[ "$OUT" = "0|absent|4194314," ] && ok "退出窗口中 PID 被复用（starttime 变化）：不向新进程发任何信号" || bad "退出窗口 PID 复用：[$OUT]"
+
+# 57e：停止前 PID 已被复用（starttime 不一致、cmdline 空）且无锁记录：不发信号，与 rc8 语义一致。
+OUT=$(run "$SF57_PRE"'
+    st57 4194315 S 9999; empty57 4194315; printf "4194315 5715\n" > "$PIDF"
+    kill() { printf "%s\n" "$*" >> "$DATADIR/k57"; return 0; }
+    sleep() { return 0; }
+    stop_daemon >/dev/null 2>&1; _rc=$?
+    printf "%s|%s|%s" "$_rc" "$(pidf57)" "$(klog57)"
+')
+[ "$OUT" = "0|absent|none" ] && ok "PID 已复用且 cmdline 为空：不误杀、不误判为退出窗口" || bad "预先 PID 复用：[$OUT]"
+
+# 57f：记录的进程已是僵尸（cmdline 空）：直接视为已停止。
+OUT=$(run "$SF57_PRE"'
+    st57 4194316 Z 5716; empty57 4194316; printf "4194316 5716\n" > "$PIDF"
+    kill() { printf "%s\n" "$*" >> "$DATADIR/k57"; return 0; }
+    sleep() { _n57=$((_n57 + 1)); return 0; }
+    stop_daemon >/dev/null 2>&1; _rc=$?
+    printf "%s|%s|%s|%s" "$_rc" "$(pidf57)" "$(klog57)" "$_n57"
+')
+[ "$OUT" = "0|absent|none|0" ] && ok "已成僵尸且 cmdline 为空：立即视为已停止，不等待、不发信号" || bad "僵尸 cmdline 空：[$OUT]"
+
+# 57g：未验证 PID（starttime 非数字、无锁记录）+ cmdline 空 + 存活：保持 rc7 语义，保留记录并失败。
+OUT=$(run "$SF57_PRE"'
+    st57 4194317 S 5717; empty57 4194317; printf "4194317 abc\n" > "$PIDF"
+    kill() { printf "%s\n" "$*" >> "$DATADIR/k57"; return 0; }
+    sleep() { return 0; }
+    stop_daemon >/dev/null 2>&1; _rc=$?
+    printf "%s|%s|%s" "$_rc" "$(pidf57)" "$(klog57)"
+')
+[ "$OUT" = "1|4194317 abc|none" ] && ok "未验证 PID + cmdline 空：不按退出窗口放行，保留记录并失败关闭（rc7 语义）" || bad "未验证 PID 退出窗口：[$OUT]"
+
+# 57h：pid_exit_pending 判定矩阵（真实函数，不覆盖）。
+OUT=$(run "$SF57_PRE"'
+    st57 4194318 R 5718; empty57 4194318
+    pid_exit_pending 4194318 5718; _a=$?
+    pid_exit_pending 4194318 9999; _b=$?
+    pid_exit_pending 4194318 abc; _c=$?
+    pid_exit_pending 4194318 ""; _d=$?
+    cmd57 4194318; pid_exit_pending 4194318 5718; _e=$?
+    empty57 4194318; st57 4194318 Z 5718; pid_exit_pending 4194318 5718; _f=$?
+    st57 4194318 X 5718; pid_exit_pending 4194318 5718; _g=$?
+    rm -rf "$PROC/4194318"; pid_exit_pending 4194318 5718; _h=$?
+    printf "%s%s%s%s%s%s%s%s" "$_a" "$_b" "$_c" "$_d" "$_e" "$_f" "$_g" "$_h"
+')
+[ "$OUT" = "01111111" ] && ok "pid_exit_pending 仅在“同一 starttime + 非 Z/X + cmdline 空”时成立" || bad "pid_exit_pending 矩阵：[$OUT]"
+
+# ---- 58. rc9 静态守卫：参数展开模式里的 | 必须转义（mksh 把未转义的 | 当作模式“或”） ----
+_RE58='\$\{[A-Za-z_][A-Za-z0-9_]*[%#]{1,2}([^}]*[^\\}])?[|][^}]*\}'
+_hits58=
+for _f58 in "$CORE" "$HERE/../bin/daemon.sh" "$HERE/../bin/supervisor.sh" "$HERE/../action.sh" "$HERE/../service.sh" "$HERE/../post-fs-data.sh" "$HERE/../uninstall.sh"; do
+    [ -f "$_f58" ] || continue
+    _h58=$(grep -nE "$_RE58" "$_f58" 2>/dev/null | grep -vE '^[0-9]+:[[:space:]]*#')
+    [ -n "$_h58" ] && _hits58="$_hits58 ${_f58##*/}:$_h58"
+done
+[ -z "$_hits58" ] && ok "运行时脚本无未转义 | 的参数展开模式（mksh 兼容）" || bad "参数展开含未转义 |：[$_hits58]"
 
 printf '\n通过 %s 项，失败 %s 项\n' "$PASS" "$FAIL"
 [ "$FAIL" = 0 ]

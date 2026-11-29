@@ -1,3 +1,10 @@
+## v5.0.6-rc9 — stop_daemon 退出窗口竞态修复；mksh 下末尾存活复核被跳过的修复
+
+- 基线：v5.0.6-rc8-opt（513），本版 versionCode 514。调度参数、档位、白名单、锁/回收/恢复语义不变；改动仅在 `bin/core.sh` 停止路径。
+- 退出窗口：进程收到 SIGTERM/SIGKILL 后 cmdline 已空、尚未成僵尸时，旧版会把它判为“非本模块”并提前结束等待，末尾复核再判为“无法确认已停止”而失败关闭。新增 `pid_exit_pending`（PID 在 + starttime 为数字且逐字一致 + 状态非 Z/X + cmdline 空），两个等待循环改用 `_sd_still` 继续有界等待；发信号仍只以 `pid_is_ours` 为准；PID 复用、未验证 PID、长期卡住仍失败关闭。
+- mksh 兼容：末尾复核拆分 `pid|starttime|kind` 时用了未转义的 `|`，在 mksh（Android `/system/bin/sh`）下被当作模式“或”，四个条目全部被跳过（rc7 起存在的 fail-open）。已改为 `\|`。rc7/rc8-opt 在 Debian mksh 下失败的 §29 两项实因于此，本版通过。
+- 测试：新增 §57（退出窗口 8 项）与 §58（参数展开未转义 `|` 静态守卫）；全套 125 项。dash/mksh × 普通用户/root/nobody 通过（偶发 §51 `badrc:001` 与 rc8-opt 相同，测试时序原因）；lock_stress 通过。未在真机验证。
+
 ## v5.0.6-rc7 — Review follow-ups: stale-check ordering, restore logging, stop_daemon identity retention
 
 - 基线：rc6 源码；依据 rc6 独立审查合并报告（2026-11-13，七路审查，合并评级有条件通过 B+）的定点清单，由 ChatGPT 官网产出补丁（构建方仅修正其两处 hunk 行数标注）、构建方落地并独立验证。不改调度参数、不放宽任何门禁。

@@ -1,7 +1,7 @@
 #!/system/bin/sh
 # SPDX-License-Identifier: GPL-3.0-only
 # Copyright (c) 2026 硕
-# SmoothFlow 5.0.6-rc8-opt 核心库
+# SmoothFlow 5.0.6-rc9 核心库
 # 只写 sysfs / procfs 下的运行时参数，不挂载、不修改任何分区。
 # 所有改动在重启后失效；uninstall.sh 会把仍由本模块持有的参数还原为首次写入前采集的基线值。
 #
@@ -1487,6 +1487,26 @@ pid_is_ours() {
     return 1
 }
 
+# 退出窗口：进程收到 SIGTERM/SIGKILL 后，内核已释放其地址空间（cmdline 读为空），
+# 但尚未变成僵尸（Z）或被回收。此时 pid_is_ours 因 cmdline 为空返回失败，
+# 而 stop_daemon 末尾的存活复核又看到“PID 在、starttime 一致、状态非 Z/X”，导致误判失败。
+# 仅当 PID 仍在、记录的 starttime 为数字且与现值逐字一致（同一进程，非 PID 复用）、
+# 状态非 Z/X、cmdline 为空时返回 0。只用于“继续等待其消亡”，绝不作为发送信号的依据。
+pid_exit_pending() {
+    _pe_p=$1
+    _pe_start=$2
+    case "$_pe_p" in ''|*[!0-9]*) return 1 ;; esac
+    case "$_pe_start" in ''|*[!0-9]*) return 1 ;; esac
+    [ -d "$PROC/$_pe_p" ] || return 1
+    _pstart_v "$_pe_p" || return 1
+    [ "$_PSTART" = "$_pe_start" ] || return 1
+    _pstate_v "$_pe_p" || return 1
+    case "$_PSTATE" in Z|X|x) return 1 ;; esac
+    _pe_cmd=
+    { IFS= read -r _pe_cmd < "$PROC/$_pe_p/cmdline"; } 2>/dev/null
+    [ -z "$_pe_cmd" ]
+}
+
 daemon_alive() {
     [ -f "$PIDF" ] || return 1
     _rn "$PIDF" || return 1; _da_line=$REPLY
@@ -1820,6 +1840,13 @@ remove_pidfile_if_unchanged() {
     rm -f "$_rpi_path" 2>/dev/null
 }
 
+# 等待循环的“仍需等待”判定：本模块实例仍可确认，或处于 SIGKILL/SIGTERM 后的退出窗口。
+# 信号发送仍只以 pid_is_ours 为准；退出窗口最多等满原有的有界轮次，随后由末尾复核 fail-closed。
+_sd_still() {
+    pid_is_ours "$1" "$2" "$3" && return 0
+    pid_exit_pending "$1" "$3"
+}
+
 stop_daemon() {
     set_stopped 1 || { log "无法写入停止标记，拒绝终止/恢复守护进程"; return 1; }
     [ "$(read_node "$STOPF" 2>/dev/null)" = 1 ] || { log "停止标记读回校验失败"; return 1; }
@@ -1889,8 +1916,8 @@ stop_daemon() {
     _sd_wait=0
     while [ "$_sd_wait" -lt 25 ]; do
         _sd_alive=0
-        pid_is_ours "$_sd_sp" supervisor "$_sd_sp_start" && _sd_alive=1
-        pid_is_ours "$_sd_dp" daemon "$_sd_dp_start" && _sd_alive=1
+        _sd_still "$_sd_sp" supervisor "$_sd_sp_start" && _sd_alive=1
+        _sd_still "$_sd_dp" daemon "$_sd_dp_start" && _sd_alive=1
         [ "$_sd_alive" = 0 ] && break
         sleep 0.2
         _sd_wait=$((_sd_wait + 1))
@@ -1903,16 +1930,18 @@ stop_daemon() {
     _sd_wait2=0
     while [ "$_sd_wait2" -lt 25 ]; do
         _sd_alive=0
-        pid_is_ours "$_sd_sp" supervisor "$_sd_sp_start" && _sd_alive=1
-        pid_is_ours "$_sd_dp" daemon "$_sd_dp_start" && _sd_alive=1
+        _sd_still "$_sd_sp" supervisor "$_sd_sp_start" && _sd_alive=1
+        _sd_still "$_sd_dp" daemon "$_sd_dp_start" && _sd_alive=1
         [ "$_sd_alive" = 0 ] && break
         sleep 0.2
         _sd_wait2=$((_sd_wait2 + 1))
     done
     _sd_failed=0
     for _sd_pair in "$_sd_sp|$_sd_sp_start|supervisor" "$_sd_dp|$_sd_dp_start|daemon" "$_sd_sp_unverified_pid||supervisor" "$_sd_dp_unverified_pid||daemon"; do
-        _sd_p=${_sd_pair%%|*}; _sd_rest=${_sd_pair#*|}
-        _sd_st=${_sd_rest%%|*}; _sd_kind=${_sd_rest#*|}
+        # 模式中的 | 必须转义：mksh（Android /system/bin/sh）把未转义的 | 当作模式“或”，
+        # 未转义时“去掉第一个 | 之后”的展开会得到空串，导致整个存活复核被跳过（rc7/rc8-opt 在 mksh 下的 fail-open）。
+        _sd_p=${_sd_pair%%\|*}; _sd_rest=${_sd_pair#*\|}
+        _sd_st=${_sd_rest%%\|*}; _sd_kind=${_sd_rest#*\|}
         case "$_sd_p" in ''|*[!0-9]*) continue ;; esac
         if [ -d "$PROC/$_sd_p" ]; then
             _sd_state=$(proc_state "$_sd_p" 2>/dev/null) || _sd_state=

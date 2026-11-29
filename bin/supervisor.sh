@@ -1,7 +1,7 @@
 #!/system/bin/sh
 # SPDX-License-Identifier: GPL-3.0-only
 # Copyright (c) 2026 硕
-# SmoothFlow 5.0.6-rc8-opt 看门狗：指数退避与连续快速失败熔断
+# SmoothFlow 5.0.6-rc9 看门狗：指数退避与连续快速失败熔断
 MODDIR=$(cd "${0%/*}/.." && pwd)
 . "$MODDIR/bin/core.sh"
 
