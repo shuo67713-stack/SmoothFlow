@@ -1,7 +1,7 @@
 #!/system/bin/sh
 # SPDX-License-Identifier: GPL-3.0-only
 # Copyright (c) 2026 硕
-# SmoothFlow 5.0.6-rc7 看门狗：指数退避与连续快速失败熔断
+# SmoothFlow 5.0.6-rc8-opt 看门狗：指数退避与连续快速失败熔断
 MODDIR=$(cd "${0%/*}/.." && pwd)
 . "$MODDIR/bin/core.sh"
 
@@ -11,9 +11,9 @@ if ! acquire_supervisor_lock; then
 fi
 
 supervisor_alive && { release_supervisor_lock; log "检测到已有 supervisor 实例，拒绝重复启动"; exit 0; }
-_supervisor_start=$(proc_start_time $$ 2>/dev/null) || _supervisor_start=
+_pstart_v $$; _supervisor_start=$_PSTART
 _supervisor_pid_tmp="$SUPIDF.tmp.$$"
-if ! printf '%s %s\n' "$$" "$_supervisor_start" > "$_supervisor_pid_tmp" 2>/dev/null || ! mv -f "$_supervisor_pid_tmp" "$SUPIDF" 2>/dev/null; then
+if ! _say "$$ $_supervisor_start" > "$_supervisor_pid_tmp" 2>/dev/null || ! mv -f "$_supervisor_pid_tmp" "$SUPIDF" 2>/dev/null; then
     rm -f "$_supervisor_pid_tmp" 2>/dev/null
     release_supervisor_lock
     log "supervisor PID 文件写入失败，退出"
@@ -29,7 +29,7 @@ cleanup_supervisor() {
         wait "$_supervisor_daemon_pid" 2>/dev/null || :
         _supervisor_daemon_pid=
     fi
-    _cs_now=$(read_node "$SUPIDF" 2>/dev/null)
+    _rn "$SUPIDF"; _cs_now=$REPLY
     [ "$_cs_now" = "$$ $_supervisor_start" ] && rm -f "$SUPIDF" 2>/dev/null
     release_supervisor_lock
 }

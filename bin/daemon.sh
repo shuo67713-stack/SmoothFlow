@@ -1,8 +1,9 @@
 #!/system/bin/sh
 # SPDX-License-Identifier: GPL-3.0-only
 # Copyright (c) 2026 硕
-# SmoothFlow 5.0.6-rc7 状态守护
+# SmoothFlow 5.0.6-rc8-opt 状态守护
 # 节拍 10 秒；热路径只做 Shell 内建 procfs/sysfs 读取，不调用 dumpsys。
+# 热路径函数使用 *_v 变体（结果写入全局变量），常规节拍不产生 $(...) 子 Shell。
 # 仅在状态变化时写 sysfs，参数不变时零写入。
 MODDIR=$(cd "${0%/*}/.." && pwd)
 . "$MODDIR/bin/core.sh"
@@ -12,14 +13,14 @@ if ! acquire_daemon_lock; then
     exit 0
 fi
 daemon_alive && { release_daemon_lock; log "检测到已有 daemon 实例，拒绝重复启动"; exit 0; }
-_daemon_start=$(proc_start_time $$ 2>/dev/null) || _daemon_start=
+_pstart_v $$; _daemon_start=$_PSTART
 [ -n "$_daemon_start" ] || {
     log "无法读取 daemon 启动时间，拒绝进入后台循环"
     release_daemon_lock
     exit 1
 }
 cleanup_daemon() {
-    _cd_now=$(read_node "$PIDF" 2>/dev/null) || _cd_now=
+    _rn "$PIDF"; _cd_now=$REPLY
     [ "$_cd_now" = "$$ $_daemon_start" ] && rm -f "$PIDF" 2>/dev/null
     release_daemon_lock
 }
@@ -27,13 +28,13 @@ cleanup_daemon() {
 trap 'cleanup_daemon' EXIT
 trap 'exit 0' HUP INT TERM
 _daemon_pid_tmp="$PIDF.tmp.$$"
-if ! printf '%s %s\n' "$$" "$_daemon_start" > "$_daemon_pid_tmp" 2>/dev/null || ! mv -f "$_daemon_pid_tmp" "$PIDF" 2>/dev/null; then
+if ! _say "$$ $_daemon_start" > "$_daemon_pid_tmp" 2>/dev/null || ! mv -f "$_daemon_pid_tmp" "$PIDF" 2>/dev/null; then
     rm -f "$_daemon_pid_tmp" 2>/dev/null
     log "daemon PID 文件写入失败，拒绝进入后台循环"
     release_daemon_lock
     exit 1
 fi
-_daemon_saved=$(read_node "$PIDF" 2>/dev/null) || _daemon_saved=
+_rn "$PIDF"; _daemon_saved=$REPLY
 if [ "$_daemon_saved" != "$$ $_daemon_start" ]; then
     log "daemon PID 文件读回校验失败，拒绝进入后台循环"
     release_daemon_lock
@@ -43,13 +44,12 @@ log "守护进程启动 pid=$$ 节拍=10s 快路径=procfs"
 
 state=""
 pkg=""
-last_profile=""
 tick=0
 prev_screen=""
 topo_warn_tick=0
 
 has_cg=0
-front_cgroup_file >/dev/null 2>&1 && has_cg=1
+front_cgroup_file_v && has_cg=1
 cfg_mtime=
 ss_warned=0
 drift_hits=0
@@ -64,7 +64,7 @@ while :; do
     # cgroup 可能晚于 daemon 启动才挂载；每 60 秒重探一次，避免永久退化到 dumpsys。
     if [ $((tick % 6)) -eq 1 ]; then
         _cg_new=0
-        front_cgroup_file >/dev/null 2>&1 && _cg_new=1
+        front_cgroup_file_v && _cg_new=1
         if [ "$_cg_new" != "$has_cg" ]; then
             has_cg=$_cg_new
             if [ "$has_cg" = 1 ]; then
@@ -89,7 +89,8 @@ while :; do
     fi
 
     # --- 屏幕状态：先读背光/dpms；无法判定时每 6 个节拍才复核一次 PowerManager ---
-    screen=$(screen_state)
+    screen_state_v
+    screen=$SCREEN_V
     if [ -z "$screen" ] && [ "$ss_warned" = 0 ]; then
         ss_warned=1
         log "无法读取背光/dpms，改用限频 PowerManager 复核屏幕状态"
@@ -117,7 +118,8 @@ while :; do
         continue
     fi
 
-    profile=$(get_profile)
+    get_profile_v
+    profile=$PROFILE_V
     forced=0
     game_forced && forced=1
 
@@ -146,14 +148,15 @@ while :; do
             if [ "$forced" = 1 ]; then
                 game_pkg="手动开启"
             elif [ "$has_cg" = 1 ]; then
-                game_pkg=$(detect_game_cgroup)
+                detect_game_cgroup_v
+                game_pkg=$GAME_V
                 if [ -n "$game_pkg" ]; then
                     game_misses=0
                 elif [ "$state" = game ]; then
                     # 单次 top-app cgroup 漏检不立刻退出游戏档；连续两次未命中
                     # 才用 dumpsys 低频复核，避免游戏中短暂 PID/cgroup 抖动造成降档。
                     game_misses=$((game_misses + 1))
-                    if [ "$(game_miss_policy "$state" "$game_misses")" = hold ]; then
+                    if game_miss_hold "$state" "$game_misses"; then
                         game_pkg=$pkg
                     else
                         game_pkg=$(detect_game_dumpsys)
@@ -204,7 +207,8 @@ while :; do
     case "$state" in
         on|game)
             if [ $((tick % 3)) -eq 0 ] && [ "$tick" -ge "$drift_hold" ]; then
-                _drift=$(drift_detect "$state")
+                drift_detect_v "$state"
+                _drift=$DRIFT_N
                 case "$_drift" in ''|*[!0-9]*) _drift=0 ;; esac
                 if [ "$_drift" -gt 0 ]; then
                     drift_hits=$((drift_hits + 1))
@@ -228,6 +232,5 @@ while :; do
             ;;
     esac
 
-    last_profile=$profile
     sleep 10
 done
